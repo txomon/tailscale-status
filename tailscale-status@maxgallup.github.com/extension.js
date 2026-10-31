@@ -55,20 +55,17 @@ let nodes = [];
 /** @typedef {{nodes: TailscaleNode[], subTrees: {[k: string]: NodesTree}}} NodesTree */
 /** @type {NodesTree} */
 let nodesTree = { nodes: [], subTrees: {} }
-let accounts = [];
-let currentAccount = "(click Update Accounts List)";
+/** @typedef {{id: string, nickname: string, tailnet: string, account: string, selected: boolean}} Profile */
+/** @type {Profile[]} */
+let profiles = [];
 
 let nodesMenu;
-let accountButton;
 let accountsMenu;
 let accountIndicator;
-let logoutButton;
 let exitNodeMenu;
 let sendMenu;
 let statusItem;
 let authItem;
-let needToAuth = true;
-let authUrl;
 
 let health;
 
@@ -82,7 +79,6 @@ let icon;
 let icon_down;
 let icon_up;
 let icon_exit_node;
-let SETTINGS;
 
 
 function myWarn(string) {
@@ -213,12 +209,9 @@ function getUsername(json) {
 }
 function setStatus(json) {
     authItem.label.text = "Logged in: " + getUsername(json);
-    accountIndicator.label.text = "Account: " + currentAccount;
-    authItem.sensitive = false;
     health = json.Health
     switch (json.BackendState) {
         case "Running":
-            needToAuth = true
             icon.gicon = icon_up;
             statusSwitchItem.setToggleState(true);
             statusItem.label.text = statusString + "up (no exit-node)";
@@ -231,7 +224,6 @@ function setStatus(json) {
             setAllItems(true);
             break;
         case "Stopped":
-            needToAuth = true
             icon.gicon = icon_down;
             statusSwitchItem.setToggleState(false);
             statusItem.label.text = statusString + "down";
@@ -242,15 +234,9 @@ function setStatus(json) {
         case "NeedsLogin":
             icon.gicon = icon_down;
             statusSwitchItem.setToggleState(false);
-            authUrl = json.AuthURL;
-            if (authUrl.length > 0 && needToAuth) {
-                Util.spawn(['xdg-open', authUrl])
-                needToAuth = false
-            }
-
-            authItem.sensitive = true;
+            // Enrollment happens outside this extension, it only reports the state.
             statusItem.label.text = statusString + "needs login";
-            authItem.label.text = "Click to Login"
+            authItem.label.text = "Not logged in";
 
             setAllItems(false);
             nodes = [];
@@ -271,8 +257,6 @@ function setAllItems(b) {
     sendMenu.sensitive = b;
     exitNodeMenu.sensitive = b;
     accountsMenu.sensitive = b;
-    accountButton.sensitive = b;
-    logoutButton.sensitive = b;
 }
 
 
@@ -349,7 +333,7 @@ function _refreshExitNodesMenu(menu, t, indent = '', rootScroller = null) {
 
         const item = new PopupMenu.PopupMenuItem(indent+node.name)
         item.connect('activate', () => {
-            cmdTailscale({ args: ["up", "--exit-node=" + node.address, "--reset"] })
+            cmdTailscale(["set", "--exit-node=" + node.address])
         });
         item.setOrnament(node.usesExit ? 1 : 0)
         menu.addMenuItem(item);
@@ -379,7 +363,7 @@ function refreshExitNodesMenu() {
 
     var noneItem = new PopupMenu.PopupMenuItem('None');
     noneItem.connect('activate', () => {
-        cmdTailscale({ args: ["up", "--exit-node=", "--reset"] });
+        cmdTailscale(["set", "--exit-node="]);
     });
     noneItem.setOrnament(usesExit ? 0 : 1)
     exitNodeMenu.menu.addMenuItem(noneItem, 0);
@@ -427,47 +411,24 @@ function sendFiles(dest) {
 }
 
 
-function cmdTailscaleSwitchList(unprivileged  = true) {
-    let args = ["switch", "--list"]
-    let command = (unprivileged ? ["tailscale"] : ["pkexec", "tailscale"]).concat(args);
-
+/**
+ * Run `tailscale <args>` as the session user, who must be the tailscaled
+ * operator. A failure is reported, never retried with more privileges.
+ */
+function runTailscale(args, onSuccess) {
     try {
         let proc = Gio.Subprocess.new(
-            command,
+            ["tailscale"].concat(args),
             Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
         );
         proc.communicate_utf8_async(null, null, (proc, res) => {
             try {
                 let [, stdout, stderr] = proc.communicate_utf8_finish(res);
                 if (proc.get_successful()) {
-                    accounts = stdout.split("\n")
-                    accounts = accounts.filter((item) => item.length > 0)
-                    accountsMenu.menu.removeAll()
-                    accounts.forEach((account) => {
-                        if (account.slice(-2) == " *") {
-                            account = account.slice(0, -2)
-                            currentAccount = account
-                        }
-                        let accountItem = new PopupMenu.PopupMenuItem(account)
-                        accountItem.connect('activate', () => {
-                            // find the mail address in the account string
-                            const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
-                            const email = account.match(emailRegex);
-                            if (email == null) {
-                                myError("failed to extract email from account string")
-                                return
-                            }
-                            cmdTailscaleSwitch(email[0]);
-                        });
-                        accountsMenu.menu.addMenuItem(accountItem);
-                    });
+                    onSuccess(stdout);
                 } else {
-                    if (unprivileged) {
-                        myWarn("retrying tailscale switch --list")
-                        cmdTailscaleSwitchList(false)
-                    } else {
-                        myError("cmd 'tailscale switch --list' failed")
-                    }
+                    myError("'tailscale " + args.join(" ") + "' failed: " + stderr.trim());
+                    Main.notify("tailscale " + args.join(" ") + " failed", stderr.trim());
                 }
             } catch (e) {
                 myError(e);
@@ -478,111 +439,59 @@ function cmdTailscaleSwitchList(unprivileged  = true) {
     }
 }
 
-function cmdTailscaleSwitch(account) {
-    if (currentAccount == account) {
-        Main.notify("Already logged in with " + account)
-        return
-    } else {
-        Main.notify("Switching to " + account)
-        currentAccount = account
+function cmdTailscaleSwitchList() {
+    runTailscale(["switch", "--list", "--json"], (stdout) => {
+        profiles = JSON.parse(stdout);
+        refreshAccountsMenu();
+    });
+}
+
+function refreshAccountsMenu() {
+    // Switching only makes sense with more than one profile on this machine.
+    let multiple = profiles.length > 1;
+    accountsMenu.visible = multiple;
+    accountIndicator.visible = multiple;
+
+    accountsMenu.menu.removeAll();
+    for (const profile of profiles) {
+        if (profile.selected) {
+            accountIndicator.label.text = "Account: " + profile.account + " (" + profile.tailnet + ")";
+        }
+        let item = new PopupMenu.PopupMenuItem(profile.account + " (" + profile.tailnet + ")");
+        item.setOrnament(profile.selected ? 1 : 0);
+        item.connect('activate', () => {
+            if (profile.selected) {
+                return;
+            }
+            Main.notify("Switching to " + profile.account + " (" + profile.tailnet + ")");
+            cmdTailscale(["switch", profile.id]);
+        });
+        accountsMenu.menu.addMenuItem(item);
     }
-
-    cmdTailscale({
-        args: ["switch", account],
-        addLoginServer: false
-    })
-
 }
 
 function cmdTailscaleStatus() {
-    try {
-        let proc = Gio.Subprocess.new(
-            // ["curl", "--silent", "--unix-socket", "/run/tailscale/tailscaled.sock", "http://localhost/localapi/v0/status" ],
-            ["tailscale", "status", "--json"],
-            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
-        );
-        proc.communicate_utf8_async(null, null, (proc, res) => {
-
-            try {
-                let [, stdout, stderr] = proc.communicate_utf8_finish(res);
-                if (proc.get_successful()) {
-                    const j = JSON.parse(stdout);
-                    extractNodeInfo(j);
-                    setStatus(j);
-                    refreshExitNodesMenu();
-                    refreshSendMenu();
-                    refreshNodesMenu();
-                }
-            } catch (e) {
-                myError(e);
-            }
-        });
-    } catch (e) {
-        myError(e);
-    }
+    runTailscale(["status", "--json"], (stdout) => {
+        const j = JSON.parse(stdout);
+        extractNodeInfo(j);
+        setStatus(j);
+        refreshExitNodesMenu();
+        refreshSendMenu();
+        refreshNodesMenu();
+    });
 }
 
-function cmdTailscale({args, unprivileged = true, addLoginServer = true}) {
-    let original_args = args
-
-    if (addLoginServer) {
-        args = args.concat(["--login-server=" + SETTINGS.get_string('login-server')])
-    }
-
-    let command = (unprivileged ? ["tailscale"] : ["pkexec", "tailscale"]).concat(args);
-
-    try {
-        let proc = Gio.Subprocess.new(
-            command,
-            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
-        );
-        proc.communicate_utf8_async(null, null, (proc, res) => {
-            try {
-                proc.communicate_utf8_finish(res);
-                if (!proc.get_successful()) {
-                    if (unprivileged) {
-                        cmdTailscale({
-                            args: args[0] == "up" ? original_args.concat(["--operator=" + GLib.get_user_name(), "--reset"]) : original_args,
-                            unprivileged: false,
-                            addLoginServer: addLoginServer
-                        })
-                    } else {
-                        myWarn("failed @ cmdTailscale");
-                    }
-                } else {
-                    cmdTailscaleStatus()
-                }
-            } catch (e) {
-                myError(e);
-            }
-        });
-    } catch (e) {
-        myError(e);
-    }
+function cmdTailscale(args) {
+    runTailscale(args, () => {
+        cmdTailscaleStatus();
+        cmdTailscaleSwitchList();
+    });
 }
 
 function cmdTailscaleRecFiles() {
-    try {
-        let proc = Gio.Subprocess.new(
-            ["pkexec", "tailscale", "file", "get", downloads_path],
-            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
-        );
-        proc.communicate_utf8_async(null, null, (proc, res) => {
-            try {
-                proc.communicate_utf8_finish(res);
-                if (proc.get_successful()) {
-                    Main.notify('Saved files to ' + downloads_path);
-                } else {
-                    Main.notify('Unable to receive files to ' + downloads_path, 'check logs with journalctl -f -o cat /usr/bin/gnome-shell');
-                    myWarn("failed to accept files to " + downloads_path)
-                }
-            } catch (e) {
-                myError(e);
-            }
-        });
-    } catch (e) {
-        myError(e);
-    }
+    runTailscale(["file", "get", downloads_path], () => {
+        Main.notify('Saved files to ' + downloads_path);
+    });
 }
 
 const TailscalePopup = GObject.registerClass(
@@ -605,6 +514,7 @@ const TailscalePopup = GObject.registerClass(
             this.menu.connect('open-state-changed', (menu, open) => {
                 if (open) {
                     cmdTailscaleStatus();
+                    cmdTailscaleSwitchList();
                 }
             });
 
@@ -617,46 +527,27 @@ const TailscalePopup = GObject.registerClass(
             statusItem = new PopupMenu.PopupMenuItem(statusString, { reactive: false });
 
             // ------ AUTH ITEM ------
-            authItem = new PopupMenu.PopupMenuItem("Logged in", false);
-
-            authItem.connect('activate', () => {
-                cmdTailscaleStatus()
-                if (authUrl.length == 0) {
-                    try {
-                        cmdTailscale({
-                            args: ["up"],
-                        });
-                    } catch (e) {
-                        myError(e);
-                    }
-                }
-            });
+            authItem = new PopupMenu.PopupMenuItem("Logged in", { reactive: false });
 
 
             // ------ ACCOUNT INDICATOR ------
             accountIndicator = new PopupMenu.PopupMenuItem("Account: ", { reactive: false});
+            accountIndicator.visible = false;
 
             // ------ MAIN SWITCH ------
             statusSwitchItem = new PopupMenu.PopupSwitchMenuItem("Tailscale", false);
             statusSwitchItem.connect('activate', () => {
                 if (statusSwitchItem.state) {
-                    cmdTailscale({ args: ["up"] });
+                    // A bare `up` only resumes an existing login, it changes no prefs.
+                    cmdTailscale(["up"]);
                 } else {
-                    cmdTailscale({
-                        args: ["down"],
-                        addLoginServer: false
-                    });
+                    cmdTailscale(["down"]);
                 }
-            })
-
-            // ------ UPDATE ACCOUNTS ------
-            accountButton = new PopupMenu.PopupMenuItem("Update Accounts List");
-            accountButton.connect('activate', (item) => {
-                cmdTailscaleSwitchList()
             })
 
             // ------ ACCOUNTS ------
             accountsMenu = new PopupMenu.PopupSubMenuMenuItem("Accounts");
+            accountsMenu.visible = false;
 
             // ------ NODES ------
             nodesMenu = new PopupMenu.PopupSubMenuMenuItem("Nodes");
@@ -668,9 +559,9 @@ const TailscalePopup = GObject.registerClass(
             shieldItem = new PopupMenu.PopupSwitchMenuItem("Block Incoming", false);
             shieldItem.connect('activate', () => {
                 if (shieldItem.state) {
-                    cmdTailscale({ args: ["up", "--shields-up"] });
+                    cmdTailscale(["set", "--shields-up"]);
                 } else {
-                    cmdTailscale({ args: ["up", "--shields-up=false", "--reset"] });
+                    cmdTailscale(["set", "--shields-up=false"]);
                 }
             })
 
@@ -679,9 +570,9 @@ const TailscalePopup = GObject.registerClass(
             acceptRoutesItem = new PopupMenu.PopupSwitchMenuItem("Accept Routes", false);
             acceptRoutesItem.connect('activate', () => {
                 if (acceptRoutesItem.state) {
-                    cmdTailscale({ args: ["up", "--accept-routes"] });
+                    cmdTailscale(["set", "--accept-routes"]);
                 } else {
-                    cmdTailscale({ args: ["up", "--accept-routes=false", "--reset"] });
+                    cmdTailscale(["set", "--accept-routes=false"]);
                 }
             })
 
@@ -690,13 +581,13 @@ const TailscalePopup = GObject.registerClass(
             allowLanItem.connect('activate', () => {
                 if (allowLanItem.state) {
                     if (nodes[0].usesExit) {
-                        cmdTailscale({ args: ["up", "--exit-node-allow-lan-access"] });
+                        cmdTailscale(["set", "--exit-node-allow-lan-access"]);
                     } else {
                         Main.notify("Must setup exit node first");
                         allowLanItem.setToggleState(false);
                     }
                 } else {
-                    cmdTailscale({ args: ["up", "--exit-node-allow-lan-access=false", "--reset"] });
+                    cmdTailscale(["set", "--exit-node-allow-lan-access=false"]);
                 }
             })
 
@@ -711,15 +602,6 @@ const TailscalePopup = GObject.registerClass(
 
             // ------ EXIT NODES -------
             exitNodeMenu = new PopupMenu.PopupSubMenuMenuItem("Exit Nodes");
-
-            // ------ LOG OUT -------
-            logoutButton = new PopupMenu.PopupMenuItem("Log Out");
-            logoutButton.connect('activate', () => {
-                cmdTailscale({
-                    args: ["logout"],
-                    addLoginServer: false,
-                });
-            })
 
             // ------ ABOUT MENU------
             let aboutMenu = new PopupMenu.PopupSubMenuMenuItem("About");
@@ -746,7 +628,6 @@ const TailscalePopup = GObject.registerClass(
             this.menu.addMenuItem(accountIndicator);
             this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
             this.menu.addMenuItem(nodesMenu);
-            this.menu.addMenuItem(accountButton);
             this.menu.addMenuItem(accountsMenu);
             this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
             this.menu.addMenuItem(shieldItem);
@@ -756,7 +637,6 @@ const TailscalePopup = GObject.registerClass(
             this.menu.addMenuItem(receiveFilesItem);
             this.menu.addMenuItem(sendMenu);
             this.menu.addMenuItem(exitNodeMenu);
-            this.menu.addMenuItem(logoutButton);
             this.menu.addMenuItem(aboutMenu);
             aboutMenu.menu.addMenuItem(infoMenu);
             aboutMenu.menu.addMenuItem(contributeMenu);
@@ -772,8 +652,6 @@ let tailscale;
 
 export default class TailscaleStatusExtension extends Extension {
     enable() {
-        SETTINGS = this.getSettings('org.gnome.shell.extensions.tailscale-status');
-
         cmdTailscaleStatus()
 
         tailscale = new TailscalePopup(this.path);
@@ -784,21 +662,15 @@ export default class TailscaleStatusExtension extends Extension {
 
         tailscale.destroy();
         tailscale = null;
-        SETTINGS = null;
-        accounts = [];
+        profiles = [];
         nodes = [];
-        currentAccount = null;
         nodesMenu = null;
-        accountButton = null;
         accountsMenu = null;
         accountIndicator = null;
-        logoutButton = null;
         exitNodeMenu = null;
         sendMenu = null;
         statusItem = null;
         authItem = null;
-        needToAuth = true;
-        authUrl = null;
 
         health = null;
 
